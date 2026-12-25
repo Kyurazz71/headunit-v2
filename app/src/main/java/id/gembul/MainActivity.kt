@@ -332,3 +332,4 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pick(key: String) = allApps { prefs.edit().putString(key, it).apply(); build() }
+}
