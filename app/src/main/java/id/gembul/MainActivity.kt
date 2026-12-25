@@ -216,7 +216,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() { super.onStart(); visible = true; startGps(); stopService(Intent(this, Bubble::class.java)); listen() }
     override fun onStop() { visible = false; awake = false; ear?.cancel(); super.onStop() }
     override fun onDestroy() { main.removeCallbacks(listenLater); main.removeCallbacks(tick); ear?.destroy(); tts?.shutdown(); super.onDestroy() }
-    override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) { super.onRequestPermissionsResult(c, p, r); listen(); startGps(); camera() }
+    override fun onRequestPermissionsResult(c: Int, p: Array<String>, r: IntArray) { super.onRequestPermissionsResult(c, p, r); listen(); startGps(); camera() }
 
     private fun say(text: String) {
         status.text = text
@@ -332,7 +332,3 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pick(key: String) = allApps { prefs.edit().putString(key, it).apply(); build() }
-}
-```[cite: 2]
-
-Silakan *commit* perubahan ini ke GitHub dan jalankan ulang *build*-nya. Kalau masih ada error dari file lain (`Extra.kt` atau `Bubble.kt`), kabari saja!
