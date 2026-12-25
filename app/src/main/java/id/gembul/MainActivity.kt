@@ -116,8 +116,9 @@ class MainActivity : ComponentActivity() {
         music.addView(info, lp(0, -2, 1f)); music.addView(art, lp(dp(72), dp(72)))
 
         val shelf = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        val extra = prefs.getStringSet("extra", emptySet())!!
-        (slots.keys.map { pkg(it) } + extra).forEach { p ->
+        val extra = prefs.getStringSet("extra", emptySet()) ?: emptySet()
+        val allPackages: List<String> = slots.keys.map { pkg(it) } + extra
+        allPackages.forEach { p ->
             val info2 = runCatching { packageManager.getApplicationInfo(p, 0) }.getOrNull() ?: return@forEach
             val item = box(true).apply { background = null; setOnClickListener { launchPkg(p) } }
             item.addView(ImageView(this).apply { setImageDrawable(packageManager.getApplicationIcon(info2)) }, dp(52), dp(52))
@@ -147,13 +148,6 @@ class MainActivity : ComponentActivity() {
         }
         styleClock()
         camera()
-    }
-
-    private fun styleClock() {
-        val s = prefs.getInt("style", 0)
-        clock.textSize = listOf(56f, 48f, 52f)[s]
-        clock.setTextColor(listOf(Color.WHITE, Color.CYAN, Color.rgb(255, 160, 60))[s])
-        clock.typeface = listOf(Typeface.DEFAULT_BOLD, Typeface.MONOSPACE, Typeface.SERIF)[s]
     }
 
     override fun onConfigurationChanged(n: Configuration) { super.onConfigurationChanged(n); build() }
@@ -210,17 +204,6 @@ class MainActivity : ComponentActivity() {
                 4 -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         }.show()
-    }
-
-    override fun onStart(id: String?) {}
-                override fun onDone(id: String?) { main.post { speaking = false; listen() } }
-                @Deprecated("Deprecated in Java")
-                override fun onError(id: String?) { onDone(id) }
-            })
-            say(listOf("Halo Bos! Sabuk dulu, baru gaya.", "Gembul siap, Bos. Gas pelan-pelan.").random())
-        }
-        requestPermissions(arrayOf(RECORD_AUDIO, "android.permission.CAMERA", "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION"), 1)
-        tick.run()
     }
 
     private fun styleClock() {
@@ -350,3 +333,6 @@ class MainActivity : ComponentActivity() {
 
     private fun pick(key: String) = allApps { prefs.edit().putString(key, it).apply(); build() }
 }
+```[cite: 2]
+
+Silakan *commit* perubahan ini ke GitHub dan jalankan ulang *build*-nya. Kalau masih ada error dari file lain (`Extra.kt` atau `Bubble.kt`), kabari saja!
