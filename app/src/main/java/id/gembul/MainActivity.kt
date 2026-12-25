@@ -86,7 +86,7 @@ class MainActivity : ComponentActivity() {
     // Reactive UI States (Jetpack Compose)
     private var timeText by mutableStateOf("00:00")
     private var dateText by mutableStateOf("")
-    private var statusText by mutableStateOf("Bilang: "Halo Gembul"")
+    private var statusText by mutableStateOf("Bilang: \"Halo Gembul\"")
     private var speedKmh by mutableIntStateOf(0)
     private var isPlaying by mutableStateOf(false)
     private var songTitle by mutableStateOf("Tidak ada media aktif")
@@ -251,7 +251,6 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         visible = true
         startGps()
-        // Matikan floating bubble saat kembali ke layar penuh Gembul
         stopService(Intent(this, Bubble::class.java))
         listen()
     }
@@ -379,7 +378,7 @@ class MainActivity : ComponentActivity() {
             }
             song != null -> {
                 val key = if ("spotify" in c) "spotify" else "youtube"
-                val q = song.replace(Regex("\b(di|buka|youtube|spotify|musik|lagu|dong)\b"), " ").trim()
+                val q = song.replace(Regex("\\b(di|buka|youtube|spotify|musik|lagu|dong)\\b"), " ").trim()
                 when {
                     q.isEmpty() -> { open(key); say("Membuka $key, Bos.") }
                     key == "spotify" -> {
@@ -424,7 +423,8 @@ class MainActivity : ComponentActivity() {
                 con.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                 con.connectTimeout = 8000
                 con.readTimeout = 8000
-                Regex(""videoId":"([\w-]{11})"").find(con.getInputStream().bufferedReader().readText())?.groupValues?.get(1)
+                val pattern = Regex("\"videoId\":\"([\\w-]{11})\"")
+                pattern.find(con.getInputStream().bufferedReader().readText())?.groupValues?.get(1)
             }.getOrNull()
             main.post {
                 if (id != null) view("https://www.youtube.com/watch?v=$id", "youtube")
@@ -437,12 +437,6 @@ class MainActivity : ComponentActivity() {
         packageManager.getLaunchIntentForPackage(p)?.let { launch(it) }
     }
 
-    /**
-     * Mode 2 Aplikasi Otomatis Split Screen + Floating Bubble Mengambang (HyperOS / Xiaomi Pad 6):
-     * 1. Cek izin overlay & aksesibilitas
-     * 2. Nyalakan Floating Bubble Gembul agar tetap melayang di layar
-     * 3. Buka Maps -> Trigger Split Screen HyperOS -> Buka YouTube di sisi sebelahnya
-     */
     private fun startDuoSplitScreen() {
         if (!Settings.canDrawOverlays(this)) {
             say("Izinkan dulu tampilan mengambang di atas aplikasi lain, Bos.")
@@ -457,19 +451,15 @@ class MainActivity : ComponentActivity() {
         val first = appIntent("maps") ?: return pick("maps")
         val second = appIntent("youtube") ?: return pick("youtube")
 
-        // 1. Munculkan Floating Bubble Gembul agar tidak tertutup
         startService(Intent(this, Bubble::class.java))
 
-        // 2. Buka aplikasi pertama (Maps)
         first.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         accService.startActivity(first)
 
-        // 3. Paksa Split Screen di HyperOS setelah Maps tampil (1.2 detik)
         main.postDelayed({
             accService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
         }, 1200)
 
-        // 4. Luncurkan aplikasi kedua (YouTube) ke panel split screen sebelahnya (2.3 detik)
         main.postDelayed({
             second.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
             accService.startActivity(second)
@@ -498,7 +488,7 @@ class MainActivity : ComponentActivity() {
                     1 -> {
                         standbyEnabled = !standbyEnabled
                         ear?.cancel()
-                        statusText = if (standbyEnabled) "Bilang: "Halo Gembul"" else "Gembul tidur"
+                        statusText = if (standbyEnabled) "Bilang: \"Halo Gembul\"" else "Gembul tidur"
                         listen()
                     }
                     2 -> pick("maps")
@@ -560,7 +550,6 @@ fun CarPlayDashboard(
     onMediaPlayPause: () -> Unit,
     onMediaNext: () -> Unit
 ) {
-    // Ambient Background yang hidup & berubah lembut
     val infiniteTransition = rememberInfiniteTransition(label = "bgAnim")
     val glowShift by infiniteTransition.animateFloat(
         initialValue = 0f,
@@ -585,7 +574,6 @@ fun CarPlayDashboard(
             )
             .padding(14.dp)
     ) {
-        // Ambient Blur dari Sampul Album jika ada
         if (albumArt != null) {
             Image(
                 bitmap = albumArt.asImageBitmap(),
@@ -602,7 +590,6 @@ fun CarPlayDashboard(
             modifier = Modifier.fillMaxSize(),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. SIDE DOCK VERTIKAL KIRI (GAYA APPLE CARPLAY)
             CarPlaySideDock(
                 timeText = timeText,
                 isListening = isListening,
@@ -616,21 +603,18 @@ fun CarPlayDashboard(
                 onTalkClick = onTalkClick
             )
 
-            // 2. KONTEN UTAMA (SPLIT DASHBOARD + BOTTOM SHELF)
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // BAGIAN ATAS: PANEL KIRI (RADAR / NAVIGASI / KAMERA) + PANEL KANAN (JAM & MEDIA)
                 Row(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    // PANEL KIRI (56%): LIVE RADAR / 3D ROAD / USB CAMERA
                     GlassCard(
                         modifier = Modifier
                             .weight(1.35f)
@@ -647,7 +631,6 @@ fun CarPlayDashboard(
                                 )
                             }
 
-                            // Badge Navigasi Cepat di Pojok Kiri Atas Panel
                             Row(
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
@@ -676,14 +659,12 @@ fun CarPlayDashboard(
                         }
                     }
 
-                    // PANEL KANAN (44%): KARTU JAM + AI ORB & KARTU MEDIA ANIMASI
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight(),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        // KARTU ATAS: JAM DIGITAL BESAR & STATUS AI
                         GlassCard(
                             modifier = Modifier
                                 .weight(0.95f)
@@ -716,7 +697,6 @@ fun CarPlayDashboard(
                                     fontWeight = FontWeight.Medium
                                 )
                                 Spacer(modifier = Modifier.height(10.dp))
-                                // Pill Status AI dengan Animasi Gelombang
                                 Row(
                                     modifier = Modifier
                                         .clip(CircleShape)
@@ -738,7 +718,6 @@ fun CarPlayDashboard(
                             }
                         }
 
-                        // KARTU BAWAH: PEMUTAR MUSIK / YOUTUBE DENGAN PIRINGAN BERPUTAR & VISUALIZER
                         MediaPlayerCard(
                             modifier = Modifier
                                 .weight(1.15f)
@@ -754,7 +733,6 @@ fun CarPlayDashboard(
                     }
                 }
 
-                // BAGIAN BAWAH: RAK APLIKASI (APP DOCK) + TOMBOL SPLIT SCREEN 2 APLIKASI
                 GlassCard(
                     modifier = Modifier
                         .height(86.dp)
@@ -767,7 +745,6 @@ fun CarPlayDashboard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        // Tombol Unggulan: Mode 2 Aplikasi Split Screen + Floating Bubble
                         SpringButton(onClick = onSplitDuo) {
                             Row(
                                 modifier = Modifier
@@ -789,7 +766,6 @@ fun CarPlayDashboard(
                             }
                         }
 
-                        // Deretan Ikon Aplikasi Favorit
                         LazyRow(
                             modifier = Modifier.weight(1f),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -823,7 +799,6 @@ fun CarPlayDashboard(
                             }
                         }
 
-                        // Tombol Tambah Pintasan (+)
                         SpringButton(onClick = onAddApp) {
                             Box(
                                 modifier = Modifier
@@ -885,7 +860,6 @@ fun CarPlaySideDock(
                 DockIconButton(Icons.Rounded.Settings, Color(0xFF94A3B8), onOpenSettings)
             }
 
-            // AI ORB GEMBUL BERDENYUT (ALA SIRI / CARPLAY)
             AiOrbButton(
                 active = isListening || isSpeaking || isAwake,
                 onClick = onTalkClick
@@ -975,7 +949,6 @@ fun MediaPlayerCard(
     onPlayPause: () -> Unit,
     onNext: () -> Unit
 ) {
-    // Rotasi Piringan Album saat Musik / YouTube Berjalan
     val inf = rememberInfiniteTransition(label = "disc")
     val discAngle by inf.animateFloat(
         initialValue = 0f,
@@ -995,7 +968,6 @@ fun MediaPlayerCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // Piringan Sampul Album Berputar
                 Box(
                     modifier = Modifier
                         .size(72.dp)
@@ -1020,7 +992,6 @@ fun MediaPlayerCard(
                             modifier = Modifier.size(40.dp)
                         )
                     }
-                    // Lubang tengah piringan vinyl
                     Box(
                         modifier = Modifier
                             .size(14.dp)
@@ -1047,12 +1018,10 @@ fun MediaPlayerCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    // Audio Spectrum Visualizer Real-Time
                     AudioVisualizerBars(isPlaying = isPlaying)
                 }
             }
 
-            // Tombol Kontrol Media Membal (Spring)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1142,9 +1111,6 @@ fun AiWaveMini(active: Boolean) {
     )
 }
 
-/**
- * Animasi Jalan 3D Perspektif + Speedometer Busur Neon + Radar Mobil
- */
 @Composable
 fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier = Modifier) {
     val inf = rememberInfiniteTransition(label = "road")
@@ -1169,7 +1135,6 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
             val cx = w / 2f
             val horizon = h * 0.44f
 
-            // Langit & Aspal Gradien
             drawRect(
                 brush = Brush.verticalGradient(
                     0.0f to Color(0xFF04091A),
@@ -1178,7 +1143,6 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
                 )
             )
 
-            // Cakrawala Glow
             drawLine(
                 color = Color(0xAA38BDF8),
                 start = Offset(0f, horizon),
@@ -1186,7 +1150,6 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
                 strokeWidth = 3f
             )
 
-            // Garis Perspektif Jalan 3D
             for (i in -4..4) {
                 val alpha = 1f - (kotlin.math.abs(i) / 5f)
                 drawLine(
@@ -1197,7 +1160,6 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
                 )
             }
 
-            // Garis Melintang Bergerak (Efek Melaju Maju)
             for (i in 0..6) {
                 val t = ((i + phase) / 7f)
                 val y = horizon + (h - horizon) * (t * t)
@@ -1210,7 +1172,6 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
                 )
             }
 
-            // Radar Pulse di sekitar mobil
             val radarRadius = h * 0.26f
             val radAngle = radarSweep * (PI / 180.0)
             drawCircle(
@@ -1229,7 +1190,6 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
                 strokeWidth = 3f
             )
 
-            // Siluet Mobil Futuristik + Lampu Rem Merah Neon
             val carW = w * 0.16f
             val carH = h * 0.11f
             val carTop = h * 0.72f
@@ -1246,7 +1206,6 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
                 cornerRadius = androidx.compose.ui.geometry.CornerRadius(16f, 16f),
                 style = Stroke(width = 3f)
             )
-            // Lampu LED Belakang
             drawRect(
                 color = Color(0xFFEF4444),
                 topLeft = Offset(cx - carW * 0.42f, carTop + carH * 0.35f),
@@ -1258,7 +1217,6 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
                 size = androidx.compose.ui.geometry.Size(carW * 0.24f, 6f)
             )
 
-            // Busur Speedometer Digital di Bagian Atas
             val arcSize = h * 0.34f
             val arcTopLeft = Offset(cx - arcSize / 2, h * 0.08f)
             drawArc(
@@ -1282,7 +1240,6 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
             )
         }
 
-        // Angka Speedometer di Tengah Busur
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -1308,7 +1265,6 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
 
 @Composable
 fun UsbCameraPreview(modifier: Modifier = Modifier) {
-    val context = LocalContext.current
     val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
     AndroidView(
         modifier = modifier,
