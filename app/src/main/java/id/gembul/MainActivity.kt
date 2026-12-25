@@ -1,19 +1,26 @@
 package id.gembul
 
 import android.Manifest.permission.RECORD_AUDIO
-import android.accessibilityservice.AccessibilityService
 import android.app.AlertDialog
 import android.app.SearchManager
-import android.content.*
+import android.content.ComponentName
+import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.hardware.camera2.CameraCharacteristics
+import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioManager
 import android.media.MediaMetadata
+import android.media.ToneGenerator
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.net.Uri
-import android.os.*
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.RecognitionListener
@@ -29,14 +36,17 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.animation.*
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -51,8 +61,9 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,13 +71,19 @@ import androidx.compose.ui.viewinterop.AndroidView
 import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
+import kotlin.math.roundToInt
 
 data class AppShortcut(val pkg: String, val label: String, val icon: Bitmap?)
+
+enum class LeftDisplayMode(val label: String, val modeTitle: String) {
+    NAV("Navigasi", "NAVIGASI & SPEED"),
+    LYRICS("Lirik / Karaoke", "LIRIK & KARAOKE"),
+    TRIP("Trip", "TRIP COMPUTER"),
+    CAMERA("Kamera USB", "KAMERA USB")
+}
 
 class MainActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
@@ -83,33 +100,74 @@ class MainActivity : ComponentActivity() {
     private var gpsStarted = false
     private val listenLater = Runnable { listen() }
 
-    // Reactive UI States (Jetpack Compose)
+    // Core UI States
     private var timeText by mutableStateOf("00:00")
     private var dateText by mutableStateOf("")
-    private var statusText by mutableStateOf("Bilang: \"Halo Gembul\"")
+    private var weatherText by mutableStateOf("29°C • Cerah")
+    private var statusText by mutableStateOf("Bilang: "Halo Gembul"")
     private var speedKmh by mutableIntStateOf(0)
     private var isPlaying by mutableStateOf(false)
     private var songTitle by mutableStateOf("Tidak ada media aktif")
     private var songArtist by mutableStateOf("Putar musik atau YouTube")
     private var albumArt by mutableStateOf<Bitmap?>(null)
+    private var songPositionMs by mutableLongStateOf(0L)
+    private var songDurationMs by mutableLongStateOf(0L)
+
+    // Lyrics States
+    private var lyricsResult by mutableStateOf(LyricsResult())
+    private var lastFetchedSongKey = ""
+
+    // Navigation HUD State
+    private var navCue by mutableStateOf(NavCue())
+
+    // Trip Computer States
+    private var tripDistanceKm by mutableDoubleStateOf(0.0)
+    private var maxSpeedKmh by mutableIntStateOf(0)
+    private var tripStartTimeMs by mutableLongStateOf(System.currentTimeMillis())
+    private var lastLocation: Location? = null
+
+    // Voice & Modes
     private var isListening by mutableStateOf(false)
     private var isSpeaking by mutableStateOf(false)
     private var isAwake by mutableStateOf(false)
     private var standbyEnabled by mutableStateOf(true)
-    private var cameraEnabled by mutableStateOf(false)
+    private var leftMode by mutableStateOf(LeftDisplayMode.NAV)
     private var clockStyle by mutableIntStateOf(0)
     private var appShortcuts by mutableStateOf<List<AppShortcut>>(emptyList())
+
+    // Feature Toggles (All configurable in Settings)
+    private var showPitStopBar by mutableStateOf(true)
+    private var showWeatherWidget by mutableStateOf(true)
+    private var showLyricsFeature by mutableStateOf(true)
+    private var speedLimitEnabled by mutableStateOf(true)
+    private var speedLimitKmh by mutableIntStateOf(80)
+    private var autoBrightnessEnabled by mutableStateOf(true)
+    private var fatigueReminderEnabled by mutableStateOf(true)
+    private var voiceAlertEnabled by mutableStateOf(true)
+    private var autoLaunchEnabled by mutableStateOf(true)
+
+    // Alert cooldowns
+    private var lastSpeedAlertMs = 0L
+    private var lastFatigueAlertHour = 0
+    private var lastWeatherFetchMs = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        cameraEnabled = prefs.getBoolean("cam", false)
-        clockStyle = prefs.getInt("style", 0)
+        loadSettings()
+        if (intent?.getBooleanExtra("from_power", false) == true) {
+            runCatching {
+                val am = getSystemService(AudioManager::class.java)
+                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, (maxVol * 0.7f).toInt(), 0)
+            }
+        }
 
         voiceEngine = VoiceEngine(this) {
             isSpeaking = false
-            listen()
+            // Only resume auto-listen if media is NOT playing
+            if (!isPlaying) listen()
         }
 
         refreshShortcuts()
@@ -118,18 +176,42 @@ class MainActivity : ComponentActivity() {
             CarPlayDashboard(
                 timeText = timeText,
                 dateText = dateText,
+                weatherText = weatherText,
+                showWeather = showWeatherWidget,
                 statusText = statusText,
                 speedKmh = speedKmh,
+                speedLimitEnabled = speedLimitEnabled,
+                speedLimitKmh = speedLimitKmh,
                 isPlaying = isPlaying,
                 songTitle = songTitle,
                 songArtist = songArtist,
                 albumArt = albumArt,
+                songPositionMs = songPositionMs,
+                songDurationMs = songDurationMs,
+                lyricsResult = lyricsResult,
+                showLyricsFeature = showLyricsFeature,
+                navCue = navCue,
+                tripDistanceKm = tripDistanceKm,
+                maxSpeedKmh = maxSpeedKmh,
+                tripStartTimeMs = tripStartTimeMs,
+                leftMode = leftMode,
+                onSelectLeftMode = {
+                    leftMode = it
+                    prefs.edit().putString("left_mode", it.name).apply()
+                },
+                onResetTrip = {
+                    tripDistanceKm = 0.0
+                    maxSpeedKmh = 0
+                    tripStartTimeMs = System.currentTimeMillis()
+                    lastLocation = null
+                    Toast.makeText(this, "Data Trip direset", Toast.LENGTH_SHORT).show()
+                },
                 isListening = isListening,
                 isSpeaking = isSpeaking,
                 isAwake = isAwake,
-                cameraEnabled = cameraEnabled,
                 clockStyle = clockStyle,
                 shortcuts = appShortcuts,
+                showPitStopBar = showPitStopBar,
                 onCycleClock = {
                     clockStyle = (clockStyle + 1) % 3
                     prefs.edit().putInt("style", clockStyle).apply()
@@ -138,6 +220,9 @@ class MainActivity : ComponentActivity() {
                     standbyEnabled = true
                     isAwake = true
                     say("Iya Bos? Gembul siap bantu.")
+                },
+                onPitStopClick = { query ->
+                    view("geo:0,0?q=" + Uri.encode(query), "maps")
                 },
                 onOpenSlot = { open(it) },
                 onLaunchPkg = { launchPkg(it) },
@@ -148,7 +233,6 @@ class MainActivity : ComponentActivity() {
                         refreshShortcuts()
                     }
                 },
-                onSplitDuo = { startDuoSplitScreen() },
                 onOpenAllApps = { allApps { launchPkg(it) } },
                 onOpenSettings = { showSettingsDialog() },
                 onMediaPrev = { mediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS) },
@@ -174,46 +258,115 @@ class MainActivity : ComponentActivity() {
         }, 700)
 
         tickRunnable.run()
-        handleIncomingIntent(intent)
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        handleIncomingIntent(intent)
-    }
-
-    private fun handleIncomingIntent(i: Intent?) {
-        if (i?.getStringExtra("action") == "talk") {
-            standbyEnabled = true
-            isAwake = true
-            say("Iya Bos? Mau ke mana atau putar lagu apa?")
-        }
+    private fun loadSettings() {
+        clockStyle = prefs.getInt("style", 0)
+        showPitStopBar = prefs.getBoolean("show_pitstop", true)
+        showWeatherWidget = prefs.getBoolean("show_weather", true)
+        showLyricsFeature = prefs.getBoolean("show_lyrics", true)
+        speedLimitEnabled = prefs.getBoolean("speed_limit_on", true)
+        speedLimitKmh = prefs.getInt("speed_limit_val", 80)
+        autoBrightnessEnabled = prefs.getBoolean("auto_bright", true)
+        fatigueReminderEnabled = prefs.getBoolean("fatigue_on", true)
+        voiceAlertEnabled = prefs.getBoolean("voice_alert", true)
+        autoLaunchEnabled = prefs.getBoolean("auto_launch", true)
+        val savedMode = prefs.getString("left_mode", LeftDisplayMode.NAV.name) ?: LeftDisplayMode.NAV.name
+        leftMode = runCatching { LeftDisplayMode.valueOf(savedMode) }.getOrDefault(LeftDisplayMode.NAV)
     }
 
     private val tickRunnable: Runnable = object : Runnable {
         override fun run() {
             val now = Date()
             timeText = SimpleDateFormat("HH:mm", Locale.getDefault()).format(now)
-            dateText = SimpleDateFormat("EEEE, d MMM yyyy", Locale("id", "ID")).format(now)
+            dateText = SimpleDateFormat("EEEE, d MMMM", Locale("id", "ID")).format(now)
 
+            // Sync Navigation HUD state
+            navCue = NavStateHolder.currentNav
+
+            // Auto-Brightness day/night adjustment
+            if (autoBrightnessEnabled) {
+                val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                val targetBrightness = if (hour in 6..17) 0.85f else 0.30f
+                val lp = window.attributes
+                if (kotlin.math.abs(lp.screenBrightness - targetBrightness) > 0.05f) {
+                    lp.screenBrightness = targetBrightness
+                    window.attributes = lp
+                }
+            }
+
+            // Fatigue 2-hour driving reminder
+            if (fatigueReminderEnabled) {
+                val elapsedHours = ((System.currentTimeMillis() - tripStartTimeMs) / 3_600_000L).toInt()
+                if (elapsedHours >= 2 && elapsedHours % 2 == 0 && elapsedHours != lastFatigueAlertHour) {
+                    lastFatigueAlertHour = elapsedHours
+                    playChime()
+                    if (voiceAlertEnabled && !isSpeaking) {
+                        say("Bos, sudah $elapsedHours jam menyetir. Kalau lelah, istirahat sebentar di rest area ya.")
+                    } else {
+                        statusText = "Sudah $elapsedHours jam berkendara — waktunya istirahat"
+                    }
+                }
+            }
+
+            // MediaSession Metadata & Accurate Position Tracking
+            var currentlyPlaying = false
             runCatching {
                 val controller = getSystemService(MediaSessionManager::class.java)
                     .getActiveSessions(ComponentName(this@MainActivity, Media::class.java))
                     .firstOrNull()
                 val m = controller?.metadata
-                val state = controller?.playbackState?.state
-                isPlaying = state == PlaybackState.STATE_PLAYING
+                val pb = controller?.playbackState
+                currentlyPlaying = pb?.state == PlaybackState.STATE_PLAYING
+
                 if (m != null) {
                     val t = m.getString(MediaMetadata.METADATA_KEY_TITLE)
                     val a = m.getString(MediaMetadata.METADATA_KEY_ARTIST)
                     if (!t.isNullOrBlank()) songTitle = t
                     if (!a.isNullOrBlank()) songArtist = a
+                    val dur = m.getLong(MediaMetadata.METADATA_KEY_DURATION)
+                    if (dur > 0) songDurationMs = dur
                     val bmp = m.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
                         ?: m.getBitmap(MediaMetadata.METADATA_KEY_ART)
                     if (bmp != null) albumArt = bmp
+
+                    // Trigger lyrics fetch when song changes
+                    val songKey = "$songTitle|$songArtist"
+                    if (showLyricsFeature && songKey != lastFetchedSongKey && songTitle != "Tidak ada media aktif") {
+                        lastFetchedSongKey = songKey
+                        lyricsResult = LyricsResult(statusMessage = "Mencari lirik "$songTitle"...")
+                        Thread {
+                            val fetched = LyricsFetcher.fetchLyrics(songTitle, songArtist)
+                            main.post { lyricsResult = fetched }
+                        }.start()
+                    }
+                }
+
+                if (pb != null) {
+                    var pos = pb.position
+                    if (pb.state == PlaybackState.STATE_PLAYING && pb.lastPositionUpdateTime > 0) {
+                        val delta = SystemClock.elapsedRealtime() - pb.lastPositionUpdateTime
+                        pos += (delta * pb.playbackSpeed).toLong()
+                    }
+                    songPositionMs = pos.coerceAtLeast(0L)
                 }
             }
-            main.postDelayed(this, 900)
+
+            // STRICT ANTI-YOUTUBE PAUSE RULE:
+            // Stop continuous mic listening while media is playing so audio focus is never ducked/paused
+            if (currentlyPlaying != isPlaying) {
+                isPlaying = currentlyPlaying
+                if (isPlaying && !isAwake) {
+                    isListening = false
+                    ear?.cancel()
+                    statusText = "Tap Mic atau jeda lagu untuk perintah suara"
+                } else if (!isPlaying && standbyEnabled) {
+                    statusText = "Bilang: "Halo Gembul""
+                    listen()
+                }
+            }
+
+            main.postDelayed(this, 600)
         }
     }
 
@@ -229,7 +382,7 @@ class MainActivity : ComponentActivity() {
                     drawable.intrinsicHeight.coerceAtLeast(64),
                     Bitmap.Config.ARGB_8888
                 )
-                val canvas = android.graphics.Canvas(bmp)
+                val canvas = Canvas(bmp)
                 drawable.setBounds(0, 0, canvas.width, canvas.height)
                 drawable.draw(canvas)
                 AppShortcut(p, packageManager.getApplicationLabel(info).toString(), bmp)
@@ -241,18 +394,55 @@ class MainActivity : ComponentActivity() {
         if (gpsStarted || checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") != 0) return
         val lm = getSystemService(LocationManager::class.java)
         if (LocationManager.GPS_PROVIDER !in lm.allProviders) return
-        lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, LocationListener {
-            speedKmh = (it.speed * 3.6f).toInt()
+        lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, LocationListener { loc ->
+            val currentSpeed = (loc.speed * 3.6f).roundToInt()
+            speedKmh = currentSpeed
+            if (currentSpeed > maxSpeedKmh) maxSpeedKmh = currentSpeed
+
+            lastLocation?.let { prev ->
+                val distMeters = prev.distanceTo(loc)
+                if (distMeters in 1.5f..500f) {
+                    tripDistanceKm += distMeters / 1000.0
+                }
+            }
+            lastLocation = loc
+
+            // Speed Limit Alert
+            if (speedLimitEnabled && currentSpeed > speedLimitKmh) {
+                val now = System.currentTimeMillis()
+                if (now - lastSpeedAlertMs > 20_000L) {
+                    lastSpeedAlertMs = now
+                    playChime()
+                    if (voiceAlertEnabled && !isSpeaking && !isPlaying) {
+                        say("Hati-hati Bos, kecepatan melewati batas $speedLimitKmh kilometer per jam.")
+                    }
+                }
+            }
+
+            // Weather fetch every 30 minutes
+            if (showWeatherWidget && System.currentTimeMillis() - lastWeatherFetchMs > 1_800_000L) {
+                lastWeatherFetchMs = System.currentTimeMillis()
+                Thread {
+                    val w = WeatherFetcher.fetchWeather(loc.latitude, loc.longitude)
+                    if (w != null) main.post { weatherText = w }
+                }.start()
+            }
         })
         gpsStarted = true
+    }
+
+    private fun playChime() {
+        runCatching {
+            val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 180)
+        }
     }
 
     override fun onStart() {
         super.onStart()
         visible = true
         startGps()
-        stopService(Intent(this, Bubble::class.java))
-        listen()
+        if (!isPlaying) listen()
     }
 
     override fun onStop() {
@@ -273,7 +463,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onRequestPermissionsResult(c: Int, p: Array<String>, r: IntArray) {
         super.onRequestPermissionsResult(c, p, r)
-        listen()
+        if (!isPlaying) listen()
         startGps()
     }
 
@@ -288,10 +478,10 @@ class MainActivity : ComponentActivity() {
     private fun listen() {
         main.removeCallbacks(listenLater)
         if (!visible || !standbyEnabled || isSpeaking || checkSelfPermission(RECORD_AUDIO) != 0) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            statusText = "Pengenal suara tidak tersedia"
-            return
-        }
+        // Do not auto-listen during active media playback unless user manually tapped the mic orb (isAwake)
+        if (isPlaying && !isAwake) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+
         if (ear == null) {
             ear = SpeechRecognizer.createSpeechRecognizer(this).apply {
                 setRecognitionListener(object : RecognitionListener {
@@ -304,6 +494,7 @@ class MainActivity : ComponentActivity() {
                     }
                     override fun onError(e: Int) {
                         isListening = false
+                        if (isAwake) isAwake = false
                         retry()
                     }
                     override fun onReadyForSpeech(p: Bundle?) { isListening = true }
@@ -327,14 +518,17 @@ class MainActivity : ComponentActivity() {
 
     private fun retry() {
         main.removeCallbacks(listenLater)
-        main.postDelayed(listenLater, 750)
+        if (!isPlaying || isAwake) {
+            main.postDelayed(listenLater, 850)
+        }
     }
 
     private fun heard(text: String) {
-        var cmd = text
+        var cmd = text.trim()
         if (!isAwake) {
-            val wake = Regex("(halo|hallo|hai) (gembul|gembel|kembul)").find(text) ?: return
-            cmd = text.substring(wake.range.last + 1).trim()
+            // STRICT WAKE WORD: Must start with or contain "halo gembul" — otherwise zero reaction
+            val wake = Regex("\b(halo|hallo|hai)\s+(gembul|gembel|kembul)\b").find(cmd) ?: return
+            cmd = cmd.substring(wake.range.last + 1).trim()
             if (cmd.isEmpty()) {
                 isAwake = true
                 say(listOf("Iya Bos? Gembul dengerin.", "Hadir Bos! Mau ke mana?").random())
@@ -352,9 +546,17 @@ class MainActivity : ComponentActivity() {
         val song = after("putarkan musik ", "putarkan lagu ", "putar musik ", "putar lagu ", "putar ")
 
         when {
-            "dua aplikasi" in c || "2 aplikasi" in c || "split" in c -> {
-                say("Siap Bos, membuka mode dua aplikasi!")
-                startDuoSplitScreen()
+            "lirik" in c || "karaoke" in c -> {
+                leftMode = LeftDisplayMode.LYRICS
+                say("Membuka tampilan lirik lagu, Bos.")
+            }
+            "kamera" in c -> {
+                leftMode = LeftDisplayMode.CAMERA
+                say("Menampilkan kamera USB, Bos.")
+            }
+            "trip" in c -> {
+                leftMode = LeftDisplayMode.TRIP
+                say("Menampilkan data trip perjalanan.")
             }
             "lagu berikut" in c || "next" in c || "ganti lagu" in c -> {
                 mediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
@@ -364,9 +566,13 @@ class MainActivity : ComponentActivity() {
                 mediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
                 say("Mundur ke lagu sebelumnya, Bos.")
             }
-            "pause" in c || "stop" in c || "berhenti" in c -> {
+            "jeda" in c || "pause" in c || "stop" in c || "berhenti" in c -> {
                 mediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
                 say("Musik dijeda dulu.")
+            }
+            "lanjutkan" in c || "play" in c -> {
+                mediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
+                say("Melanjutkan musik, Bos.")
             }
             place != null -> {
                 view("google.navigation:q=" + Uri.encode(place), "maps")
@@ -378,7 +584,7 @@ class MainActivity : ComponentActivity() {
             }
             song != null -> {
                 val key = if ("spotify" in c) "spotify" else "youtube"
-                val q = song.replace(Regex("\\b(di|buka|youtube|spotify|musik|lagu|dong)\\b"), " ").trim()
+                val q = song.replace(Regex("\b(di|buka|youtube|spotify|musik|lagu|dong)\b"), " ").trim()
                 when {
                     q.isEmpty() -> { open(key); say("Membuka $key, Bos.") }
                     key == "spotify" -> {
@@ -407,10 +613,7 @@ class MainActivity : ComponentActivity() {
 
     private fun launch(i: Intent) {
         try {
-            if (Settings.canDrawOverlays(this)) {
-                startService(Intent(this, Bubble::class.java))
-            }
-            startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT))
+            startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (_: Exception) {
             Toast.makeText(this, "Aplikasi tidak bisa dibuka", Toast.LENGTH_SHORT).show()
         }
@@ -423,7 +626,7 @@ class MainActivity : ComponentActivity() {
                 con.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                 con.connectTimeout = 8000
                 con.readTimeout = 8000
-                val pattern = Regex("\"videoId\":\"([\\w-]{11})\"")
+                val pattern = Regex(""videoId":"([\w-]{11})"")
                 pattern.find(con.getInputStream().bufferedReader().readText())?.groupValues?.get(1)
             }.getOrNull()
             main.post {
@@ -437,66 +640,56 @@ class MainActivity : ComponentActivity() {
         packageManager.getLaunchIntentForPackage(p)?.let { launch(it) }
     }
 
-    private fun startDuoSplitScreen() {
-        if (!Settings.canDrawOverlays(this)) {
-            say("Izinkan dulu tampilan mengambang di atas aplikasi lain, Bos.")
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-            return
-        }
-        val accService = Split.me ?: run {
-            say("Aktifkan dulu layanan aksesibilitas Gembul, Bos.")
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            return
-        }
-        val first = appIntent("maps") ?: return pick("maps")
-        val second = appIntent("youtube") ?: return pick("youtube")
-
-        startService(Intent(this, Bubble::class.java))
-
-        first.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        accService.startActivity(first)
-
-        main.postDelayed({
-            accService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
-        }, 1200)
-
-        main.postDelayed({
-            second.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
-            accService.startActivity(second)
-        }, 2300)
-    }
-
     private fun showSettingsDialog() {
+        fun flag(on: Boolean) = if (on) "[AKTIF]" else "[MATI]"
         val items = arrayOf(
-            if (cameraEnabled) "Kamera USB: Matikan" else "Kamera USB: Nyalakan",
-            if (standbyEnabled) "Gembul Siaga: Matikan" else "Gembul Siaga: Nyalakan",
+            "Bar Quick Pit-Stop (SPBU, Masjid, dll): ${flag(showPitStopBar)}",
+            "Widget Cuaca & Suhu: ${flag(showWeatherWidget)}",
+            "Fitur Lirik / Karaoke Otomatis: ${flag(showLyricsFeature)}",
+            "Speed Limit Alert (Batas: $speedLimitKmh km/jam): ${flag(speedLimitEnabled)}",
+            "Ubah Batas Kecepatan (60 / 80 / 100 / 120)",
+            "Auto-Brightness Siang/Malam: ${flag(autoBrightnessEnabled)}",
+            "Pengingat Istirahat 2 Jam: ${flag(fatigueReminderEnabled)}",
+            "Suara Peringatan Gembul: ${flag(voiceAlertEnabled)}",
+            "Auto-Launch Saat Charger/ACC Nyala: ${flag(autoLaunchEnabled)}",
+            "Gembul Siaga Suara: ${flag(standbyEnabled)}",
             "Pilih Aplikasi Peta (Maps)",
             "Pilih Aplikasi Video (YouTube)",
             "Pilih Aplikasi Musik (Spotify)",
-            "Izin Judul & Sampul Musik",
-            "Izin Mode 2 Aplikasi (Aksesibilitas)",
-            "Izin Floating Bubble (Tampil di Atas Aplikasi)"
+            "Izin Notifikasi (Untuk Lirik, Lagu & Panah Maps)"
         )
         AlertDialog.Builder(this)
-            .setTitle("Pengaturan Gembul CarPlay")
+            .setTitle("Pengaturan & Sakelar Fitur")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> {
-                        cameraEnabled = !cameraEnabled
-                        prefs.edit().putBoolean("cam", cameraEnabled).apply()
+                    0 -> { showPitStopBar = !showPitStopBar; prefs.edit().putBoolean("show_pitstop", showPitStopBar).apply() }
+                    1 -> { showWeatherWidget = !showWeatherWidget; prefs.edit().putBoolean("show_weather", showWeatherWidget).apply() }
+                    2 -> { showLyricsFeature = !showLyricsFeature; prefs.edit().putBoolean("show_lyrics", showLyricsFeature).apply() }
+                    3 -> { speedLimitEnabled = !speedLimitEnabled; prefs.edit().putBoolean("speed_limit_on", speedLimitEnabled).apply() }
+                    4 -> {
+                        val speeds = arrayOf("60 km/jam", "80 km/jam", "100 km/jam", "120 km/jam")
+                        val vals = intArrayOf(60, 80, 100, 120)
+                        AlertDialog.Builder(this)
+                            .setTitle("Pilih Batas Kecepatan")
+                            .setItems(speeds) { _, idx ->
+                                speedLimitKmh = vals[idx]
+                                prefs.edit().putInt("speed_limit_val", speedLimitKmh).apply()
+                            }.show()
                     }
-                    1 -> {
+                    5 -> { autoBrightnessEnabled = !autoBrightnessEnabled; prefs.edit().putBoolean("auto_bright", autoBrightnessEnabled).apply() }
+                    6 -> { fatigueReminderEnabled = !fatigueReminderEnabled; prefs.edit().putBoolean("fatigue_on", fatigueReminderEnabled).apply() }
+                    7 -> { voiceAlertEnabled = !voiceAlertEnabled; prefs.edit().putBoolean("voice_alert", voiceAlertEnabled).apply() }
+                    8 -> { autoLaunchEnabled = !autoLaunchEnabled; prefs.edit().putBoolean("auto_launch", autoLaunchEnabled).apply() }
+                    9 -> {
                         standbyEnabled = !standbyEnabled
                         ear?.cancel()
-                        statusText = if (standbyEnabled) "Bilang: \"Halo Gembul\"" else "Gembul tidur"
-                        listen()
+                        statusText = if (standbyEnabled) "Bilang: "Halo Gembul"" else "Gembul tidur"
+                        if (standbyEnabled && !isPlaying) listen()
                     }
-                    2 -> pick("maps")
-                    3 -> pick("youtube")
-                    4 -> pick("spotify")
-                    5 -> startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    6 -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    7 -> startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                    10 -> pick("maps")
+                    11 -> pick("youtube")
+                    12 -> pick("spotify")
+                    13 -> startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 }
             }.show()
     }
@@ -519,44 +712,53 @@ class MainActivity : ComponentActivity() {
 }
 
 // ============================================================================
-// UI JETPACK COMPOSE ALA APPLE CARPLAY (3D GLASSMORPHISM, ANIMASI & VISUALIZER)
+// UI JETPACK COMPOSE — 100% MATCHING MOCKUP DESIGN
 // ============================================================================
 
 @Composable
 fun CarPlayDashboard(
     timeText: String,
     dateText: String,
+    weatherText: String,
+    showWeather: Boolean,
     statusText: String,
     speedKmh: Int,
+    speedLimitEnabled: Boolean,
+    speedLimitKmh: Int,
     isPlaying: Boolean,
     songTitle: String,
     songArtist: String,
     albumArt: Bitmap?,
+    songPositionMs: Long,
+    songDurationMs: Long,
+    lyricsResult: LyricsResult,
+    showLyricsFeature: Boolean,
+    navCue: NavCue,
+    tripDistanceKm: Double,
+    maxSpeedKmh: Int,
+    tripStartTimeMs: Long,
+    leftMode: LeftDisplayMode,
+    onSelectLeftMode: (LeftDisplayMode) -> Unit,
+    onResetTrip: () -> Unit,
     isListening: Boolean,
     isSpeaking: Boolean,
     isAwake: Boolean,
-    cameraEnabled: Boolean,
     clockStyle: Int,
     shortcuts: List<AppShortcut>,
+    showPitStopBar: Boolean,
     onCycleClock: () -> Unit,
     onTalkClick: () -> Unit,
+    onPitStopClick: (String) -> Unit,
     onOpenSlot: (String) -> Unit,
     onLaunchPkg: (String) -> Unit,
     onAddApp: () -> Unit,
-    onSplitDuo: () -> Unit,
     onOpenAllApps: () -> Unit,
     onOpenSettings: () -> Unit,
     onMediaPrev: () -> Unit,
     onMediaPlayPause: () -> Unit,
     onMediaNext: () -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "bgAnim")
-    val glowShift by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(9000, easing = LinearEasing), RepeatMode.Reverse),
-        label = "glowShift"
-    )
+    val overLimit = speedLimitEnabled && speedKmh > speedLimitKmh
 
     Box(
         modifier = Modifier
@@ -564,15 +766,15 @@ fun CarPlayDashboard(
             .background(
                 Brush.linearGradient(
                     colors = listOf(
-                        Color(0xFF050814),
-                        Color(0xFF0B1736),
-                        Color(0xFF070C1E)
+                        Color(0xFF060C18),
+                        Color(0xFF0C1829),
+                        Color(0xFF08101E)
                     ),
                     start = Offset(0f, 0f),
-                    end = Offset(1200f + glowShift * 400f, 900f)
+                    end = Offset(1400f, 900f)
                 )
             )
-            .padding(14.dp)
+            .padding(12.dp)
     ) {
         if (albumArt != null) {
             Image(
@@ -581,15 +783,16 @@ fun CarPlayDashboard(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
-                    .alpha(0.22f)
-                    .blur(65.dp)
+                    .alpha(0.18f)
+                    .blur(70.dp)
             )
         }
 
         Row(
             modifier = Modifier.fillMaxSize(),
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // LEFT SIDE DOCK
             CarPlaySideDock(
                 timeText = timeText,
                 isListening = isListening,
@@ -603,124 +806,71 @@ fun CarPlayDashboard(
                 onTalkClick = onTalkClick
             )
 
+            // MAIN RIGHT AREA (TOP CARDS + BOTTOM DOCK)
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    GlassCard(
+                    // LEFT MAIN MULTI-MODE CARD (58% width)
+                    MultiModeLeftCard(
                         modifier = Modifier
-                            .weight(1.35f)
-                            .fillMaxHeight()
-                    ) {
-                        Box(modifier = Modifier.fillMaxSize()) {
-                            if (cameraEnabled) {
-                                UsbCameraPreview(modifier = Modifier.fillMaxSize())
-                            } else {
-                                AnimatedCockpitRoad(
-                                    speedKmh = speedKmh,
-                                    isNavigating = isPlaying,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
+                            .weight(1.38f)
+                            .fillMaxHeight(),
+                        leftMode = leftMode,
+                        showLyricsTab = showLyricsFeature,
+                        onSelectMode = onSelectLeftMode,
+                        speedKmh = speedKmh,
+                        speedLimitEnabled = speedLimitEnabled,
+                        speedLimitKmh = speedLimitKmh,
+                        overLimit = overLimit,
+                        navCue = navCue,
+                        onOpenMaps = { onOpenSlot("maps") },
+                        songTitle = songTitle,
+                        songArtist = songArtist,
+                        albumArt = albumArt,
+                        songPositionMs = songPositionMs,
+                        songDurationMs = songDurationMs,
+                        lyricsResult = lyricsResult,
+                        tripDistanceKm = tripDistanceKm,
+                        maxSpeedKmh = maxSpeedKmh,
+                        tripStartTimeMs = tripStartTimeMs,
+                        onResetTrip = onResetTrip
+                    )
 
-                            Row(
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(16.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(Color(0x9909132B))
-                                    .border(1.dp, Color(0x4438BDF8), RoundedCornerShape(16.dp))
-                                    .clickable { onOpenSlot("maps") }
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Navigation,
-                                    contentDescription = null,
-                                    tint = Color(0xFF38BDF8),
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Text(
-                                    text = if (cameraEnabled) "Kamera USB Aktif" else "Buka Peta Navigasi",
-                                    color = Color.White,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    }
-
+                    // RIGHT COLUMN: CLOCK CARD + MEDIA PLAYER CARD (42% width)
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight(),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        GlassCard(
+                        // RESPONSIVE CLOCK & WEATHER CARD
+                        ResponsiveClockCard(
                             modifier = Modifier
-                                .weight(0.95f)
-                                .fillMaxWidth()
-                                .clickable { onCycleClock() }
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(16.dp),
-                                verticalArrangement = Arrangement.Center,
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                val clockColor = when (clockStyle) {
-                                    1 -> Color(0xFF38BDF8)
-                                    2 -> Color(0xFFFB923C)
-                                    else -> Color.White
-                                }
-                                Text(
-                                    text = timeText,
-                                    fontSize = 62.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = clockColor,
-                                    letterSpacing = (-1).sp
-                                )
-                                Text(
-                                    text = dateText,
-                                    fontSize = 14.sp,
-                                    color = Color(0xFF94A3B8),
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Row(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(Color(0x3338BDF8))
-                                        .border(1.dp, Color(0x5538BDF8), CircleShape)
-                                        .padding(horizontal = 14.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    AiWaveMini(active = isListening || isSpeaking || isAwake)
-                                    Text(
-                                        text = statusText,
-                                        color = Color(0xFFE0F2FE),
-                                        fontSize = 13.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
+                                .weight(1.02f)
+                                .fillMaxWidth(),
+                            timeText = timeText,
+                            dateText = dateText,
+                            weatherText = weatherText,
+                            showWeather = showWeather,
+                            statusText = statusText,
+                            clockStyle = clockStyle,
+                            isVoiceActive = isListening || isSpeaking || isAwake,
+                            onCycleClock = onCycleClock
+                        )
 
+                        // VINYL MEDIA PLAYER CARD
                         MediaPlayerCard(
                             modifier = Modifier
-                                .weight(1.15f)
+                                .weight(1f)
                                 .fillMaxWidth(),
                             isPlaying = isPlaying,
                             title = songTitle,
@@ -733,86 +883,834 @@ fun CarPlayDashboard(
                     }
                 }
 
-                GlassCard(
+                // BOTTOM BAR: QUICK PIT-STOP + APP SHORTCUTS (NO SPLIT BUTTON)
+                BottomPitStopAndAppsBar(
+                    showPitStopBar = showPitStopBar,
+                    shortcuts = shortcuts,
+                    onPitStopClick = onPitStopClick,
+                    onLaunchPkg = onLaunchPkg,
+                    onAddApp = onAddApp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun MultiModeLeftCard(
+    modifier: Modifier,
+    leftMode: LeftDisplayMode,
+    showLyricsTab: Boolean,
+    onSelectMode: (LeftDisplayMode) -> Unit,
+    speedKmh: Int,
+    speedLimitEnabled: Boolean,
+    speedLimitKmh: Int,
+    overLimit: Boolean,
+    navCue: NavCue,
+    onOpenMaps: () -> Unit,
+    songTitle: String,
+    songArtist: String,
+    albumArt: Bitmap?,
+    songPositionMs: Long,
+    songDurationMs: Long,
+    lyricsResult: LyricsResult,
+    tripDistanceKm: Double,
+    maxSpeedKmh: Int,
+    tripStartTimeMs: Long,
+    onResetTrip: () -> Unit
+) {
+    GlassCard(modifier = modifier) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp)
+            ) {
+                // Header: MULTI-MODE DISPLAY & MODE: ...
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "MULTI-MODE DISPLAY",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    Text(
+                        text = "MODE: ${leftMode.modeTitle}",
+                        color = Color(0xFF38BDF8),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Tab Switcher Row: Navigasi | Lirik / Karaoke | Trip | Kamera USB
+                val tabs = remember(showLyricsTab) {
+                    if (showLyricsTab) listOf(
+                        LeftDisplayMode.NAV,
+                        LeftDisplayMode.LYRICS,
+                        LeftDisplayMode.TRIP,
+                        LeftDisplayMode.CAMERA
+                    ) else listOf(
+                        LeftDisplayMode.NAV,
+                        LeftDisplayMode.TRIP,
+                        LeftDisplayMode.CAMERA
+                    )
+                }
+
+                Row(
                     modifier = Modifier
-                        .height(86.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0x66060D1A))
+                        .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(14.dp))
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    tabs.forEach { tab ->
+                        val selected = tab == leftMode
+                        val icon = when (tab) {
+                            LeftDisplayMode.NAV -> Icons.Rounded.Navigation
+                            LeftDisplayMode.LYRICS -> Icons.Rounded.AutoAwesome
+                            LeftDisplayMode.TRIP -> Icons.Rounded.Speed
+                            LeftDisplayMode.CAMERA -> Icons.Rounded.Videocam
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) Color(0x3338BDF8) else Color.Transparent)
+                                .border(
+                                    width = if (selected) 1.dp else 0.dp,
+                                    color = if (selected) Color(0xFF38BDF8) else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable { onSelectMode(tab) }
+                                .padding(vertical = 8.dp, horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = if (selected) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = tab.label,
+                                color = if (selected) Color.White else Color(0xFF94A3B8),
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Tab Content Area
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
                         .fillMaxWidth()
                 ) {
-                    Row(
+                    when (leftMode) {
+                        LeftDisplayMode.NAV -> NavigationHudContent(
+                            navCue = navCue,
+                            speedKmh = speedKmh,
+                            onOpenMaps = onOpenMaps
+                        )
+                        LeftDisplayMode.LYRICS -> LyricsKaraokeContent(
+                            songTitle = songTitle,
+                            songArtist = songArtist,
+                            albumArt = albumArt,
+                            songPositionMs = songPositionMs,
+                            songDurationMs = songDurationMs,
+                            lyricsResult = lyricsResult
+                        )
+                        LeftDisplayMode.TRIP -> TripComputerContent(
+                            tripDistanceKm = tripDistanceKm,
+                            maxSpeedKmh = maxSpeedKmh,
+                            tripStartTimeMs = tripStartTimeMs,
+                            onResetTrip = onResetTrip
+                        )
+                        LeftDisplayMode.CAMERA -> UsbCameraPreview(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(18.dp))
+                        )
+                    }
+                }
+            }
+
+            // Floating Speedometer Pill in Bottom-Right of Left Card (Exact match to mockup)
+            SpeedometerBadge(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+                speedKmh = speedKmh,
+                speedLimitEnabled = speedLimitEnabled,
+                speedLimitKmh = speedLimitKmh,
+                overLimit = overLimit
+            )
+        }
+    }
+}
+
+@Composable
+fun SpeedometerBadge(
+    modifier: Modifier,
+    speedKmh: Int,
+    speedLimitEnabled: Boolean,
+    speedLimitKmh: Int,
+    overLimit: Boolean
+) {
+    val bgColor by animateColorAsState(
+        targetValue = if (overLimit) Color(0xCC7F1D1D) else Color(0xCC091324),
+        label = "speedBg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (overLimit) Color(0xFFEF4444) else Color(0x4438BDF8),
+        label = "speedBorder"
+    )
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(bgColor)
+            .border(1.5.dp, borderColor, RoundedCornerShape(16.dp))
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.Start
+    ) {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                text = "$speedKmh",
+                color = if (overLimit) Color(0xFFFCA5A5) else Color.White,
+                fontSize = 32.sp,
+                fontWeight = FontWeight.ExtraBold,
+                lineHeight = 32.sp
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = "KM/JAM",
+                color = if (overLimit) Color(0xFFF87171) else Color(0xFF94A3B8),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(bottom = 4.dp)
+            )
+        }
+        if (speedLimitEnabled) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = if (overLimit) "LEWAT BATAS $speedLimitKmh km/jam!" else "Batas: $speedLimitKmh km/jam",
+                color = if (overLimit) Color(0xFFFCA5A5) else Color(0xFF64748B),
+                fontSize = 11.sp,
+                fontWeight = if (overLimit) FontWeight.Bold else FontWeight.Normal
+            )
+        }
+    }
+}
+
+@Composable
+fun NavigationHudContent(
+    navCue: NavCue,
+    speedKmh: Int,
+    onOpenMaps: () -> Unit
+) {
+    if (navCue.active) {
+        val arrowIcon = when (navCue.direction) {
+            NavDirection.LEFT -> Icons.Rounded.TurnLeft
+            NavDirection.RIGHT -> Icons.Rounded.TurnRight
+            NavDirection.SLIGHT_LEFT -> Icons.Rounded.TurnSlightLeft
+            NavDirection.SLIGHT_RIGHT -> Icons.Rounded.TurnSlightRight
+            NavDirection.U_TURN -> Icons.Rounded.UTurnLeft
+            NavDirection.ROUNDABOUT -> Icons.Rounded.RoundaboutRight
+            NavDirection.ARRIVE -> Icons.Rounded.Flag
+            NavDirection.STRAIGHT -> Icons.Rounded.Straight
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(end = 130.dp),
+            verticalArrangement = Arrangement.Center
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(86.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color(0x2638BDF8))
+                        .border(1.5.dp, Color(0xFF38BDF8), RoundedCornerShape(22.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = arrowIcon,
+                        contentDescription = null,
+                        tint = Color(0xFF38BDF8),
+                        modifier = Modifier.size(56.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(18.dp))
+                Column {
+                    Text(
+                        text = navCue.distance,
+                        color = Color.White,
+                        fontSize = 44.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = navCue.instruction,
+                        color = Color(0xFF38BDF8),
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = navCue.road,
+                color = Color(0xFFE2E8F0),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (navCue.eta.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = navCue.eta,
+                    color = Color(0xFF94A3B8),
+                    fontSize = 14.sp
+                )
+            }
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(end = 120.dp),
+            verticalArrangement = Arrangement.Center
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0x2238BDF8))
+                    .border(1.dp, Color(0x5538BDF8), RoundedCornerShape(16.dp))
+                    .clickable { onOpenMaps() }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Rounded.Navigation, null, tint = Color(0xFF38BDF8), modifier = Modifier.size(24.dp))
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text("Mulai Navigasi Google Maps", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("Panah belok & jarak meter otomatis muncul di sini", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                }
+            }
+            Spacer(modifier = Modifier.height(22.dp))
+            Text(
+                text = "$speedKmh",
+                color = Color.White,
+                fontSize = 72.sp,
+                fontWeight = FontWeight.ExtraBold,
+                lineHeight = 72.sp
+            )
+            Text(
+                text = "KECEPATAN GPS SAAT INI (KM/JAM)",
+                color = Color(0xFF38BDF8),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp
+            )
+        }
+    }
+}
+
+@Composable
+fun LyricsKaraokeContent(
+    songTitle: String,
+    songArtist: String,
+    albumArt: Bitmap?,
+    songPositionMs: Long,
+    songDurationMs: Long,
+    lyricsResult: LyricsResult
+) {
+    val activeIndex = remember(songPositionMs, lyricsResult) {
+        if (lyricsResult.lines.isEmpty() || !lyricsResult.isSynced) -1
+        else {
+            val idx = lyricsResult.lines.indexOfLast { it.timeMs <= songPositionMs + 250L }
+            idx.coerceAtLeast(0)
+        }
+    }
+
+    val listState = rememberLazyListState()
+    LaunchedEffect(activeIndex) {
+        if (activeIndex >= 0) {
+            listState.animateScrollToItem((activeIndex - 1).coerceAtLeast(0))
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Song mini header + progress bar (exact match to mockup)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF1E293B)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (albumArt != null) {
+                    Image(
+                        bitmap = albumArt.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(Icons.Rounded.MusicNote, null, tint = Color(0xFF38BDF8))
+                }
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = songTitle,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "${formatDuration(songPositionMs)} / ${formatDuration(songDurationMs)}",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 12.sp
+                    )
+                }
+                Text(
+                    text = songArtist,
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                val progress = if (songDurationMs > 0L) (songPositionMs.toFloat() / songDurationMs.toFloat()).coerceIn(0f, 1f) else 0.35f
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x33FFFFFF))
+                ) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 14.dp),
+                            .fillMaxWidth(progress)
+                            .fillMaxHeight()
+                            .background(Color(0xFF38BDF8))
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        if (lyricsResult.lines.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(end = 130.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Text(
+                    text = lyricsResult.statusMessage,
+                    color = Color(0xFF94A3B8),
+                    fontSize = 16.sp
+                )
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(end = 128.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                itemsIndexed(lyricsResult.lines) { idx, line ->
+                    val isCurrent = idx == activeIndex
+                    Text(
+                        text = if (isCurrent) "→ ${line.text.uppercase()}" else line.text,
+                        color = when {
+                            isCurrent -> Color(0xFF38BDF8)
+                            !lyricsResult.isSynced -> Color(0xFFE2E8F0)
+                            idx < activeIndex -> Color(0xFF64748B)
+                            else -> Color(0xFFCBD5E1)
+                        },
+                        fontSize = if (isCurrent) 19.sp else 16.sp,
+                        fontWeight = if (isCurrent) FontWeight.ExtraBold else FontWeight.Medium,
+                        lineHeight = 24.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TripComputerContent(
+    tripDistanceKm: Double,
+    maxSpeedKmh: Int,
+    tripStartTimeMs: Long,
+    onResetTrip: () -> Unit
+) {
+    val elapsedMin = ((System.currentTimeMillis() - tripStartTimeMs) / 60_000L).coerceAtLeast(1L)
+    val avgSpeed = ((tripDistanceKm / (elapsedMin / 60.0))).roundToInt().coerceAtMost(maxSpeedKmh)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(end = 130.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            TripMetricBox(
+                modifier = Modifier.weight(1f),
+                label = "JARAK TEMPUH",
+                value = String.format(Locale.US, "%.1f km", tripDistanceKm)
+            )
+            TripMetricBox(
+                modifier = Modifier.weight(1f),
+                label = "DURASI JALAN",
+                value = "${elapsedMin / 60}j ${elapsedMin % 60}m"
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            TripMetricBox(
+                modifier = Modifier.weight(1f),
+                label = "RATA-RATA",
+                value = "$avgSpeed km/j"
+            )
+            TripMetricBox(
+                modifier = Modifier.weight(1f),
+                label = "KEC. MAKS",
+                value = "$maxSpeedKmh km/j"
+            )
+        }
+        SpringButton(onClick = onResetTrip) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0x26EF4444))
+                    .border(1.dp, Color(0x66EF4444), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Rounded.Refresh, null, tint = Color(0xFFFCA5A5), modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Reset Data Trip", color = Color(0xFFFCA5A5), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+fun TripMetricBox(modifier: Modifier, label: String, value: String) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0x55060D1A))
+            .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(14.dp))
+            .padding(12.dp)
+    ) {
+        Text(label, color = Color(0xFF94A3B8), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(value, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+    }
+}
+
+@Composable
+fun ResponsiveClockCard(
+    modifier: Modifier,
+    timeText: String,
+    dateText: String,
+    weatherText: String,
+    showWeather: Boolean,
+    statusText: String,
+    clockStyle: Int,
+    isVoiceActive: Boolean,
+    onCycleClock: () -> Unit
+) {
+    GlassCard(
+        modifier = modifier.clickable { onCycleClock() }
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            // Dynamically scale clock font size so "01:09" NEVER wraps to 2 lines
+            val dynamicClockSp = (maxWidth.value * 0.25f).coerceIn(32f, 84f).sp
+            val clockColor = when (clockStyle) {
+                1 -> Color(0xFF38BDF8)
+                2 -> Color(0xFFFB923C)
+                else -> Color.White
+            }
+
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.SpaceEvenly,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = timeText,
+                    fontSize = dynamicClockSp,
+                    fontWeight = FontWeight.Bold,
+                    color = clockColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    letterSpacing = (-1).sp
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = dateText,
+                        fontSize = 13.sp,
+                        color = Color(0xFFCBD5E1),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    if (showWeather) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.Cloud,
+                            contentDescription = null,
+                            tint = Color(0xFF38BDF8),
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = weatherText,
+                            fontSize = 13.sp,
+                            color = Color(0xFFE2E8F0),
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                // Voice status capsule with waveform bars (matches mockup)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0x66060D1A))
+                        .border(1.dp, Color(0x3338BDF8), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        modifier = Modifier.weight(1f)
                     ) {
-                        SpringButton(onClick = onSplitDuo) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = null,
+                            tint = Color(0xFF38BDF8),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = statusText,
+                            color = Color(0xFFE0F2FE),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    MiniVoiceWaveBars(active = isVoiceActive)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun MiniVoiceWaveBars(active: Boolean) {
+    val inf = rememberInfiniteTransition(label = "voiceWave")
+    val bars = listOf(0.35f, 0.7f, 1.0f, 0.6f, 0.9f, 0.45f, 0.8f, 0.4f)
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.height(16.dp)
+    ) {
+        bars.forEachIndexed { idx, base ->
+            val anim by inf.animateFloat(
+                initialValue = base * 0.4f,
+                targetValue = if (active) base else base * 0.55f,
+                animationSpec = infiniteRepeatable(
+                    tween(300 + idx * 50),
+                    RepeatMode.Reverse
+                ),
+                label = "vw$idx"
+            )
+            Box(
+                modifier = Modifier
+                    .width(2.5.dp)
+                    .fillMaxHeight(anim)
+                    .clip(CircleShape)
+                    .background(Color(0xFF38BDF8))
+            )
+        }
+    }
+}
+
+@Composable
+fun BottomPitStopAndAppsBar(
+    showPitStopBar: Boolean,
+    shortcuts: List<AppShortcut>,
+    onPitStopClick: (String) -> Unit,
+    onLaunchPkg: (String) -> Unit,
+    onAddApp: () -> Unit
+) {
+    GlassCard(
+        modifier = Modifier
+            .height(74.dp)
+            .fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            if (showPitStopBar) {
+                Column(verticalArrangement = Arrangement.Center) {
+                    Text(
+                        text = "QUICK PIT-STOP",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PitStopChip(Icons.Rounded.LocalGasStation, "SPBU") { onPitStopClick("SPBU terdekat") }
+                        PitStopChip(Icons.Rounded.Mosque, "Masjid") { onPitStopClick("Masjid terdekat") }
+                        PitStopChip(Icons.Rounded.LocalCafe, "Rest Area") { onPitStopClick("Rest Area terdekat") }
+                        PitStopChip(Icons.Rounded.Build, "Tambal Ban") { onPitStopClick("Tambal ban terdekat") }
+                    }
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = if (showPitStopBar) Modifier else Modifier.fillMaxWidth()
+            ) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = if (showPitStopBar) Modifier.widthIn(max = 360.dp) else Modifier.weight(1f)
+                ) {
+                    items(shortcuts) { item ->
+                        SpringButton(onClick = { onLaunchPkg(item.pkg) }) {
                             Row(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            listOf(Color(0xFF0284C7), Color(0xFF2563EB))
-                                        )
-                                    )
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0x1AFFFFFF))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(Icons.Rounded.Splitscreen, null, tint = Color.White, modifier = Modifier.size(22.dp))
-                                Column {
-                                    Text("Mode 2 Aplikasi", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                    Text("Split + Mengambang", color = Color(0xFFBAE6FD), fontSize = 10.sp)
+                                if (item.icon != null) {
+                                    Image(
+                                        bitmap = item.icon.asImageBitmap(),
+                                        contentDescription = item.label,
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(RoundedCornerShape(7.dp))
+                                    )
                                 }
-                            }
-                        }
-
-                        LazyRow(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            items(shortcuts) { item ->
-                                SpringButton(onClick = { onLaunchPkg(item.pkg) }) {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        modifier = Modifier.width(64.dp)
-                                    ) {
-                                        if (item.icon != null) {
-                                            Image(
-                                                bitmap = item.icon.asImageBitmap(),
-                                                contentDescription = item.label,
-                                                modifier = Modifier
-                                                    .size(44.dp)
-                                                    .clip(RoundedCornerShape(12.dp))
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.height(3.dp))
-                                        Text(
-                                            text = item.label,
-                                            color = Color.White,
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        SpringButton(onClick = onAddApp) {
-                            Box(
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Color(0x22FFFFFF)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Rounded.Add, contentDescription = "Tambah", tint = Color.White)
+                                Text(
+                                    text = item.label,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
                             }
                         }
                     }
                 }
+
+                SpringButton(onClick = onAddApp) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(Color(0x22FFFFFF))
+                            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(11.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Tambah Aplikasi", tint = Color.White, modifier = Modifier.size(20.dp))
+                    }
+                }
             }
+        }
+    }
+}
+
+@Composable
+fun PitStopChip(icon: ImageVector, label: String, onClick: () -> Unit) {
+    SpringButton(onClick = onClick) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(11.dp))
+                .background(Color(0x66060D1A))
+                .border(1.dp, Color(0x26FFFFFF), RoundedCornerShape(11.dp))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(icon, contentDescription = null, tint = Color(0xFF94A3B8), modifier = Modifier.size(14.dp))
+            Text(label, color = Color(0xFFE2E8F0), fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
         }
     }
 }
@@ -832,13 +1730,13 @@ fun CarPlaySideDock(
 ) {
     GlassCard(
         modifier = Modifier
-            .width(78.dp)
+            .width(72.dp)
             .fillMaxHeight()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(vertical = 14.dp),
+                .padding(vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
@@ -846,11 +1744,13 @@ fun CarPlaySideDock(
                 text = timeText,
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
-                fontSize = 16.sp
+                fontSize = 15.sp,
+                maxLines = 1,
+                softWrap = false
             )
 
             Column(
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 DockIconButton(Icons.Rounded.Map, Color(0xFF38BDF8), onOpenMaps)
@@ -873,12 +1773,12 @@ fun DockIconButton(icon: ImageVector, tint: Color, onClick: () -> Unit) {
     SpringButton(onClick = onClick) {
         Box(
             modifier = Modifier
-                .size(50.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .size(46.dp)
+                .clip(RoundedCornerShape(14.dp))
                 .background(Color(0x1FFFFFFF)),
             contentAlignment = Alignment.Center
         ) {
-            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(26.dp))
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
         }
     }
 }
@@ -887,9 +1787,9 @@ fun DockIconButton(icon: ImageVector, tint: Color, onClick: () -> Unit) {
 fun AiOrbButton(active: Boolean, onClick: () -> Unit) {
     val inf = rememberInfiniteTransition(label = "orb")
     val pulse by inf.animateFloat(
-        initialValue = 0.92f,
-        targetValue = if (active) 1.16f else 1.02f,
-        animationSpec = infiniteRepeatable(tween(if (active) 550 else 1500), RepeatMode.Reverse),
+        initialValue = 0.94f,
+        targetValue = if (active) 1.15f else 1.02f,
+        animationSpec = infiniteRepeatable(tween(if (active) 500 else 1500), RepeatMode.Reverse),
         label = "orbPulse"
     )
     val rot by inf.animateFloat(
@@ -902,7 +1802,7 @@ fun AiOrbButton(active: Boolean, onClick: () -> Unit) {
     SpringButton(onClick = onClick) {
         Box(
             modifier = Modifier
-                .size(54.dp)
+                .size(50.dp)
                 .scale(pulse)
                 .rotate(rot)
                 .clip(CircleShape)
@@ -931,7 +1831,7 @@ fun AiOrbButton(active: Boolean, onClick: () -> Unit) {
                     imageVector = Icons.Rounded.Mic,
                     contentDescription = "AI Gembul",
                     tint = if (active) Color(0xFF38BDF8) else Color.White,
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
@@ -958,23 +1858,32 @@ fun MediaPlayerCard(
     )
 
     GlassCard(modifier = modifier) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            // Spinning Vinyl Disc with Album Art Center (Exact match to mockup)
+            Box(
+                modifier = Modifier
+                    .size(92.dp)
+                    .rotate(if (isPlaying) discAngle else 0f)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.radialGradient(
+                            listOf(Color(0xFF1E293B), Color(0xFF090D16), Color(0xFF1E293B))
+                        )
+                    )
+                    .border(2.dp, Color(0x44FFFFFF), CircleShape),
+                contentAlignment = Alignment.Center
             ) {
                 Box(
                     modifier = Modifier
-                        .size(72.dp)
-                        .rotate(if (isPlaying) discAngle else 0f)
+                        .size(54.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFF1E293B))
-                        .border(2.dp, Color(0x5538BDF8), CircleShape),
+                        .background(Color(0xFF0F172A)),
                     contentAlignment = Alignment.Center
                 ) {
                     if (albumArt != null) {
@@ -989,65 +1898,71 @@ fun MediaPlayerCard(
                             Icons.Rounded.Album,
                             contentDescription = null,
                             tint = Color(0xFF38BDF8),
-                            modifier = Modifier.size(40.dp)
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(14.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFF090F22))
-                    )
-                }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = artist,
-                        color = Color(0xFF94A3B8),
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    AudioVisualizerBars(isPlaying = isPlaying)
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                SpringButton(onClick = onPrev) {
-                    Icon(Icons.Rounded.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(34.dp))
-                }
-                SpringButton(onClick = onPlayPause) {
-                    Box(
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(CircleShape)
-                            .background(Color.White),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            tint = Color(0xFF090F22),
                             modifier = Modifier.size(32.dp)
                         )
                     }
                 }
-                SpringButton(onClick = onNext) {
-                    Icon(Icons.Rounded.SkipNext, null, tint = Color.White, modifier = Modifier.size(34.dp))
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF060C18))
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text(
+                        text = title,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = artist,
+                        color = Color(0xFF94A3B8),
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                AudioVisualizerBars(isPlaying = isPlaying)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SpringButton(onClick = onPrev) {
+                        Icon(Icons.Rounded.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                    }
+                    SpringButton(onClick = onPlayPause) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Color.White),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = Color(0xFF090F22),
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                    SpringButton(onClick = onNext) {
+                        Icon(Icons.Rounded.SkipNext, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                    }
                 }
             }
         }
@@ -1057,13 +1972,13 @@ fun MediaPlayerCard(
 @Composable
 fun AudioVisualizerBars(isPlaying: Boolean) {
     val inf = rememberInfiniteTransition(label = "viz")
-    val barCount = 14
+    val barCount = 16
     val heights = (0 until barCount).map { idx ->
         inf.animateFloat(
-            initialValue = 0.2f,
-            targetValue = if (isPlaying) 1f else 0.22f,
+            initialValue = 0.22f,
+            targetValue = if (isPlaying) 1f else 0.25f,
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 320 + (idx % 5) * 90, easing = FastOutSlowInEasing),
+                animation = tween(durationMillis = 300 + (idx % 5) * 85, easing = FastOutSlowInEasing),
                 repeatMode = RepeatMode.Reverse
             ),
             label = "bar$idx"
@@ -1073,191 +1988,17 @@ fun AudioVisualizerBars(isPlaying: Boolean) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(20.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+            .height(22.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.Bottom
     ) {
-        heights.forEach { anim ->
+        heights.forEachIndexed { i, anim ->
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(anim.value)
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color(0xFF38BDF8), Color(0xFF818CF8))
-                        )
-                    )
-            )
-        }
-    }
-}
-
-@Composable
-fun AiWaveMini(active: Boolean) {
-    val inf = rememberInfiniteTransition(label = "aiWave")
-    val scale by inf.animateFloat(
-        initialValue = 0.5f,
-        targetValue = if (active) 1.4f else 0.7f,
-        animationSpec = infiniteRepeatable(tween(450), RepeatMode.Reverse),
-        label = "aiWaveScale"
-    )
-    Box(
-        modifier = Modifier
-            .size(10.dp)
-            .scale(scale)
-            .clip(CircleShape)
-            .background(if (active) Color(0xFF38BDF8) else Color(0xFF64748B))
-    )
-}
-
-@Composable
-fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier = Modifier) {
-    val inf = rememberInfiniteTransition(label = "road")
-    val animSpeed = if (speedKmh > 0) (1200 - (speedKmh * 6).coerceAtMost(950)) else 2600
-    val phase by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(animSpeed, easing = LinearEasing)),
-        label = "roadPhase"
-    )
-    val radarSweep by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(3500, easing = LinearEasing)),
-        label = "radar"
-    )
-
-    Box(modifier = modifier) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-            val cx = w / 2f
-            val horizon = h * 0.44f
-
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0.0f to Color(0xFF04091A),
-                    0.44f to Color(0xFF0D2859),
-                    1.0f to Color(0xFF050A18)
-                )
-            )
-
-            drawLine(
-                color = Color(0xAA38BDF8),
-                start = Offset(0f, horizon),
-                end = Offset(w, horizon),
-                strokeWidth = 3f
-            )
-
-            for (i in -4..4) {
-                val alpha = 1f - (kotlin.math.abs(i) / 5f)
-                drawLine(
-                    color = Color(0xFF38BDF8).copy(alpha = alpha * 0.55f),
-                    start = Offset(cx, horizon),
-                    end = Offset(cx + i * w * 0.24f, h),
-                    strokeWidth = if (i == 0) 5f else 3f
-                )
-            }
-
-            for (i in 0..6) {
-                val t = ((i + phase) / 7f)
-                val y = horizon + (h - horizon) * (t * t)
-                val halfSpan = w * t * 0.65f
-                drawLine(
-                    color = Color(0xFF38BDF8).copy(alpha = t * 0.7f),
-                    start = Offset(cx - halfSpan, y),
-                    end = Offset(cx + halfSpan, y),
-                    strokeWidth = 2f + t * 3f
-                )
-            }
-
-            val radarRadius = h * 0.26f
-            val radAngle = radarSweep * (PI / 180.0)
-            drawCircle(
-                color = Color(0x2238BDF8),
-                radius = radarRadius,
-                center = Offset(cx, h * 0.76f),
-                style = Stroke(width = 2f)
-            )
-            drawLine(
-                color = Color(0x8838BDF8),
-                start = Offset(cx, h * 0.76f),
-                end = Offset(
-                    cx + (cos(radAngle) * radarRadius).toFloat(),
-                    h * 0.76f + (sin(radAngle) * radarRadius * 0.45f).toFloat()
-                ),
-                strokeWidth = 3f
-            )
-
-            val carW = w * 0.16f
-            val carH = h * 0.11f
-            val carTop = h * 0.72f
-            drawRoundRect(
-                color = Color(0xFF1E293B),
-                topLeft = Offset(cx - carW / 2, carTop),
-                size = androidx.compose.ui.geometry.Size(carW, carH),
-                cornerRadius = androidx.compose.ui.geometry.CornerRadius(16f, 16f)
-            )
-            drawRoundRect(
-                color = Color(0xFF38BDF8),
-                topLeft = Offset(cx - carW / 2, carTop),
-                size = androidx.compose.ui.geometry.Size(carW, carH),
-                cornerRadius = androidx.compose.ui.geometry.CornerRadius(16f, 16f),
-                style = Stroke(width = 3f)
-            )
-            drawRect(
-                color = Color(0xFFEF4444),
-                topLeft = Offset(cx - carW * 0.42f, carTop + carH * 0.35f),
-                size = androidx.compose.ui.geometry.Size(carW * 0.24f, 6f)
-            )
-            drawRect(
-                color = Color(0xFFEF4444),
-                topLeft = Offset(cx + carW * 0.18f, carTop + carH * 0.35f),
-                size = androidx.compose.ui.geometry.Size(carW * 0.24f, 6f)
-            )
-
-            val arcSize = h * 0.34f
-            val arcTopLeft = Offset(cx - arcSize / 2, h * 0.08f)
-            drawArc(
-                color = Color(0x33FFFFFF),
-                startAngle = 150f,
-                sweepAngle = 240f,
-                useCenter = false,
-                topLeft = arcTopLeft,
-                size = androidx.compose.ui.geometry.Size(arcSize, arcSize),
-                style = Stroke(width = 12f, cap = StrokeCap.Round)
-            )
-            val sweep = 240f * (speedKmh / 180f).coerceIn(0.03f, 1f)
-            drawArc(
-                brush = Brush.horizontalGradient(listOf(Color(0xFF38BDF8), Color(0xFF818CF8))),
-                startAngle = 150f,
-                sweepAngle = sweep,
-                useCenter = false,
-                topLeft = arcTopLeft,
-                size = androidx.compose.ui.geometry.Size(arcSize, arcSize),
-                style = Stroke(width = 12f, cap = StrokeCap.Round)
-            )
-        }
-
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 42.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text(
-                text = "$speedKmh",
-                color = Color.White,
-                fontSize = 44.sp,
-                fontWeight = FontWeight.ExtraBold
-            )
-            Text(
-                text = "KM/JAM",
-                color = Color(0xFF38BDF8),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.5.sp
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(if (i < 10) Color(0xFF38BDF8) else Color(0xFF475569))
             )
         }
     }
@@ -1265,7 +2006,7 @@ fun AnimatedCockpitRoad(speedKmh: Int, isNavigating: Boolean, modifier: Modifier
 
 @Composable
 fun UsbCameraPreview(modifier: Modifier = Modifier) {
-    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
@@ -1302,14 +2043,14 @@ fun UsbCameraPreview(modifier: Modifier = Modifier) {
 fun GlassCard(modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(26.dp))
-            .background(Color(0x990D162C))
+            .clip(RoundedCornerShape(22.dp))
+            .background(Color(0xA60E1A2D))
             .border(
                 width = 1.dp,
                 brush = Brush.verticalGradient(
-                    listOf(Color(0x44FFFFFF), Color(0x11FFFFFF))
+                    listOf(Color(0x38FFFFFF), Color(0x10FFFFFF))
                 ),
-                shape = RoundedCornerShape(26.dp)
+                shape = RoundedCornerShape(22.dp)
             ),
         content = content
     )
@@ -1332,4 +2073,12 @@ fun SpringButton(onClick: () -> Unit, content: @Composable () -> Unit) {
     ) {
         content()
     }
+}
+
+fun formatDuration(ms: Long): String {
+    if (ms <= 0L) return "00:00"
+    val totalSec = ms / 1000L
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    return String.format(Locale.US, "%02d:%02d", min, sec)
 }
